@@ -13,7 +13,6 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.net.TrafficStats
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -22,15 +21,16 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import kotlin.math.abs
 
 /**
- * Floating views over other apps:
- * - a label in the top-right corner (LIVE speed, last TEST, NEXT network), and
- * - a movable circular meter at the bottom (travel mode), shown only while the screen is on.
- * LIVE is the real traffic right now, the same reading as the status bar.
+ * Floating views over other apps, kept in ONE window so they move together:
+ * - travel mode: a circular meter at the bottom, with the live label attached under it;
+ * - otherwise: the live label alone in the top-right corner.
+ * Drag to move; a tap opens the app. Hidden while the screen is off.
  */
 class LiveSpeedService : Service() {
 
@@ -40,6 +40,8 @@ class LiveSpeedService : Service() {
         private const val TICK_MS = 1000L
         private const val METER_DP = 96
         private const val METER_BOTTOM_DP = 140
+        private const val LABEL_TOP_DP = 36
+        private const val EDGE_DP = 8
         private const val DRAG_SLOP_PX = 12
     }
 
@@ -48,12 +50,11 @@ class LiveSpeedService : Service() {
     private lateinit var settings: Settings
     private val density by lazy { resources.displayMetrics.density }
 
+    private var group: LinearLayout? = null
     private var labelView: TextView? = null
     private var meterView: SpeedMeterView? = null
+    private var shownKey = ""
     private var screenOn = true
-    private var lastRx = -1L
-    private var lastTx = -1L
-    private var lastTime = 0L
 
     private val tick = object : Runnable {
         override fun run() {
@@ -86,10 +87,8 @@ class LiveSpeedService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        // Bring the views in line with the saved settings.
-        if (settings.liveOverlay) addLabel() else removeLabel()
-        if (settings.travelMode) addMeter() else removeMeter()
-        if (labelView == null && meterView == null) {
+        showWindow()
+        if (group == null) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -102,8 +101,7 @@ class LiveSpeedService : Service() {
     override fun onDestroy() {
         handler.removeCallbacks(tick)
         runCatching { unregisterReceiver(screenReceiver) }
-        removeLabel()
-        removeMeter()
+        removeWindow()
         super.onDestroy()
     }
 
@@ -125,24 +123,50 @@ class LiveSpeedService : Service() {
         startForeground(NOTIFICATION_ID, notification)
     }
 
-    // ---- Top-right label ----
+    /**
+     * Builds the window only when the set of pieces changes (meter and/or label).
+     * Repeated start calls with the same settings do nothing, so nothing flickers.
+     */
+    private fun showWindow() {
+        val wantMeter = settings.travelMode
+        val wantLabel = settings.liveOverlay
+        val key = "$wantMeter/$wantLabel"
+        if (!wantMeter && !wantLabel) {
+            removeWindow()
+            return
+        }
+        if (group != null && key == shownKey) return
+        removeWindow()
 
-    private fun addLabel() {
-        if (labelView != null) return
         val dp = density
-        val view = TextView(this).apply {
-            setTextColor(Color.parseColor("#D8F7FF"))
-            textSize = 12f
-            typeface = Typeface.MONOSPACE
-            setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E6050A14"))
-                cornerRadius = 12 * dp
-                setStroke((1 * dp).toInt(), Color.parseColor("#00E5FF"))
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        if (wantMeter) {
+            val size = (METER_DP * dp).toInt()
+            meterView = SpeedMeterView(this, dp)
+            column.addView(meterView, LinearLayout.LayoutParams(size, size))
+        }
+        if (wantLabel) {
+            labelView = TextView(this).apply {
+                setTextColor(Color.parseColor("#D8F7FF"))
+                textSize = 12f
+                typeface = Typeface.MONOSPACE
+                setPadding((10 * dp).toInt(), (6 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt())
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#E6050A14"))
+                    cornerRadius = 12 * dp
+                    setStroke((1 * dp).toInt(), Color.parseColor("#00E5FF"))
+                }
+                text = "LIVE --"
             }
-            text = "LIVE --"
-            setOnClickListener { openApp() }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = (4 * dp).toInt() }
+            column.addView(labelView, lp)
         }
+
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -150,47 +174,33 @@ class LiveSpeedService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = (8 * dp).toInt()
-            y = (36 * dp).toInt()
+            if (wantMeter) {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                y = (METER_BOTTOM_DP * dp).toInt()
+            } else {
+                gravity = Gravity.TOP or Gravity.END
+                x = (EDGE_DP * dp).toInt()
+                y = (LABEL_TOP_DP * dp).toInt()
+            }
         }
-        windowManager.addView(view, params)
-        labelView = view
+        makeDraggable(column, params)
+        windowManager.addView(column, params)
+        group = column
+        shownKey = key
     }
 
-    private fun removeLabel() {
-        labelView?.let { runCatching { windowManager.removeView(it) } }
+    private fun removeWindow() {
+        group?.let { runCatching { windowManager.removeView(it) } }
+        group = null
         labelView = null
-    }
-
-    // ---- Bottom movable meter (travel mode) ----
-
-    private fun addMeter() {
-        if (meterView != null) return
-        val size = (METER_DP * density).toInt()
-        val meter = SpeedMeterView(this, density)
-        val params = WindowManager.LayoutParams(
-            size,
-            size,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = (resources.displayMetrics.widthPixels - size) / 2
-            y = resources.displayMetrics.heightPixels - size - (METER_BOTTOM_DP * density).toInt()
-        }
-        makeDraggable(meter, params)
-        windowManager.addView(meter, params)
-        meterView = meter
-    }
-
-    private fun removeMeter() {
-        meterView?.let { runCatching { windowManager.removeView(it) } }
         meterView = null
+        shownKey = ""
     }
 
-    /** Drag to move; a tap (without moving) opens the app. */
+    /**
+     * Drag the whole group. On the first touch the window is switched to top-left
+     * coordinates so the drag maths is simple; a tap without movement opens the app.
+     */
     private fun makeDraggable(view: View, params: WindowManager.LayoutParams) {
         var startX = 0
         var startY = 0
@@ -200,6 +210,12 @@ class LiveSpeedService : Service() {
         view.setOnTouchListener { _, e ->
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    val loc = IntArray(2)
+                    view.getLocationOnScreen(loc)
+                    params.gravity = Gravity.TOP or Gravity.START
+                    params.x = loc[0]
+                    params.y = loc[1]
+                    windowManager.updateViewLayout(view, params)
                     startX = params.x
                     startY = params.y
                     touchX = e.rawX
@@ -225,39 +241,21 @@ class LiveSpeedService : Service() {
         }
     }
 
-    // ---- Shared ----
-
-    /** Hide both views when the screen is off, and pause the updates to save battery. */
+    /** Hide the window when the screen is off, and pause the updates to save battery. */
     private fun applyScreenState() {
-        val visibility = if (screenOn) View.VISIBLE else View.GONE
-        labelView?.visibility = visibility
-        meterView?.visibility = visibility
+        group?.visibility = if (screenOn) View.VISIBLE else View.GONE
         handler.removeCallbacks(tick)
-        if (screenOn && (labelView != null || meterView != null)) handler.post(tick)
+        if (screenOn && group != null) handler.post(tick)
     }
 
     private fun updateViews() {
-        val now = System.currentTimeMillis()
-        val rx = TrafficStats.getTotalRxBytes()
-        val tx = TrafficStats.getTotalTxBytes()
-        var down = 0.0
-        var up = 0.0
-        if (lastRx >= 0 && rx >= 0 && now > lastTime) {
-            val secs = (now - lastTime) / 1000.0
-            down = maxOf(0L, rx - lastRx) * 8 / secs
-            up = maxOf(0L, tx - lastTx) * 8 / secs
-        }
-        lastRx = rx
-        lastTx = tx
-        lastTime = now
-
-        LiveState.liveDownBps = down
-        meterView?.mbps = down / 1_000_000
+        val (down, up) = TrafficMeter.sample()
+        meterView?.mbps = down * 8 / 1_000_000   // bytes/s to Mbps for the dial
         labelView?.text = labelText(down, up)
     }
 
     private fun labelText(down: Double, up: Double): String {
-        val sb = StringBuilder("LIVE ↓ ${rate(down)}  ↑ ${rate(up)}")
+        val sb = StringBuilder("LIVE ↓ ${TrafficMeter.format(down)}  ↑ ${TrafficMeter.format(up)}")
         val current = LiveState.currentMbps
         val best = LiveState.bestMbps
         val bestLabel = LiveState.bestLabel
@@ -269,9 +267,6 @@ class LiveSpeedService : Service() {
         }
         return sb.toString()
     }
-
-    private fun rate(bps: Double): String =
-        if (bps >= 1_000_000) "%.1f Mb/s".format(bps / 1_000_000) else "%.0f kb/s".format(bps / 1_000)
 
     private fun openApp() {
         startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))

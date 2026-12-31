@@ -53,6 +53,7 @@ class SettingsActivity : Activity() {
             Preset.entries.forEach { p ->
                 row.addView(button(p.label) {
                     settings.applyPreset(p)
+                    syncFloating()
                     recreate()
                 }, ui.weightLp(6))
             }
@@ -145,7 +146,13 @@ class SettingsActivity : Activity() {
                 text = "Floating speed meter while the screen is on"
                 setTextColor(pal.text)
                 isChecked = settings.travelMode
-                setOnCheckedChangeListener { _, on -> settings.travelMode = on }
+                setOnCheckedChangeListener { _, on ->
+                    settings.travelMode = on
+                    if (!syncFloating()) {
+                        settings.travelMode = false
+                        isChecked = false
+                    }
+                }
             })
             addView(ui.text(
                 "A circular meter at the bottom of the screen. Drag it anywhere, tap it to open the app. " +
@@ -209,11 +216,32 @@ class SettingsActivity : Activity() {
             ))
         })
 
+        tintSwitches(content, pal)
         val scroll = ScrollView(this).apply {
             setBackgroundColor(pal.bg)
             addView(content)
         }
         setContentView(scroll)
+    }
+
+    /**
+     * Starts the floating service when a float is wanted, stops it otherwise.
+     * Returns false (and opens the permission screen) when "Display over other apps" is missing.
+     */
+    private fun syncFloating(): Boolean {
+        val wanted = settings.liveOverlay || settings.travelMode
+        if (wanted && !android.provider.Settings.canDrawOverlays(this)) {
+            startActivity(
+                Intent(
+                    android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    android.net.Uri.parse("package:$packageName")
+                )
+            )
+            return false
+        }
+        val intent = Intent(this, LiveSpeedService::class.java)
+        if (wanted) startForegroundService(intent) else stopService(intent)
+        return true
     }
 
     private fun section(title: String) = ui.text(title, 18f, pal.text, bold = true).apply {

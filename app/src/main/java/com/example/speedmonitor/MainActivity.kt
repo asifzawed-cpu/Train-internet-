@@ -65,6 +65,13 @@ class MainActivity : Activity() {
     private var builtWith: String? = null
     private var inPip = false
     private var pipRequested = false
+    private val liveHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val liveTick = object : Runnable {
+        override fun run() {
+            renderNetworks(connectivity.activeNetwork)
+            liveHandler.postDelayed(this, 1000L)
+        }
+    }
     private var warningShown = false
     private var suggestShown = false
     private val history = mutableListOf<String>()
@@ -116,7 +123,7 @@ class MainActivity : Activity() {
         settings = Settings(this)
         pal = settings.palette()
         ui = Ui(this, pal, translucent = settings.backgroundMode == Settings.BG_PHOTO)
-        builtWith = settings.snapshot()
+        builtWith = settings.uiSnapshot()
 
         actionBar?.apply {
             setBackgroundDrawable(ColorDrawable(if (pal.neon) pal.card else pal.primary))
@@ -216,7 +223,7 @@ class MainActivity : Activity() {
                 isChecked = settings.autoCheck
                 setOnCheckedChangeListener { _, on ->
                     settings.autoCheck = on
-                    builtWith = settings.snapshot()
+                    builtWith = settings.uiSnapshot()
                     if (on) startAuto() else stopAuto()
                 }
             })
@@ -251,6 +258,7 @@ class MainActivity : Activity() {
         )
         content.addView(footer)
 
+        tintSwitches(content, pal)
         root = ScrollView(this).apply {
             background = ui.background(settings)
             addView(content)
@@ -261,17 +269,25 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         // Settings may have changed on the settings screen; rebuild with the new values.
-        if (builtWith != settings.snapshot()) {
+        if (builtWith != settings.uiSnapshot()) {
             recreate()
             return
         }
+        // Pick up toggle changes made on the Settings screen without rebuilding the page.
+        overlaySwitch.isChecked = settings.liveOverlay
+        travelSwitch.isChecked = settings.travelMode
         if (settings.autoCheck) startAuto()
         syncOverlayService()
+        liveHandler.removeCallbacks(liveTick)
+        liveHandler.post(liveTick)
     }
 
     override fun onPause() {
         // Keep checking while in the pop-out window.
-        if (!pipRequested && !isInPictureInPictureMode) stopAuto()
+        if (!pipRequested && !isInPictureInPictureMode) {
+            stopAuto()
+            liveHandler.removeCallbacks(liveTick)
+        }
         super.onPause()
     }
 
@@ -368,7 +384,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderNetworks(active: Network?) {
-        val lines = mutableListOf("Live now: ${rate(LiveState.liveDownBps)}")
+        val lines = mutableListOf("Live now: ${TrafficMeter.format(TrafficMeter.sample().first)}")
         if (lastResults.isEmpty()) {
             lines += "Tap Test speed now to compare networks."
         } else {
@@ -550,7 +566,7 @@ class MainActivity : Activity() {
             return
         }
         settings.liveOverlay = on
-        builtWith = settings.snapshot()
+        builtWith = settings.uiSnapshot()
         syncOverlayService()
     }
 
@@ -560,7 +576,7 @@ class MainActivity : Activity() {
             return
         }
         settings.travelMode = on
-        builtWith = settings.snapshot()
+        builtWith = settings.uiSnapshot()
         syncOverlayService()
     }
 

@@ -134,7 +134,10 @@ class Settings(context: Context) {
         travelMode = p == Preset.TRAVEL
     }
 
-    /** Changes when any setting changes, so screens know to rebuild. */
+    /** Only the values that change how the main page looks. Toggles do not rebuild the page. */
+    fun uiSnapshot(): String = listOf(themeIndex, backgroundMode, backgroundUri, thresholdMbps).joinToString("|")
+
+    /** Changes when any setting changes. */
     fun snapshot(): String = listOf(
         autoCheck, intervalSec, thresholdMbps, themeIndex,
         suggestNetwork, backgroundMode, backgroundUri, popOnHome, liveOverlay, travelMode
