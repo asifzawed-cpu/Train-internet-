@@ -1,11 +1,12 @@
 package com.example.speedmonitor
 
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.view.MenuItem
-import android.view.ViewGroup
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.RadioButton
@@ -15,6 +16,10 @@ import android.widget.SeekBar
 import android.widget.Switch
 
 class SettingsActivity : Activity() {
+
+    companion object {
+        const val PICK_PHOTO = 7
+    }
 
     private lateinit var settings: Settings
     private lateinit var pal: Palette
@@ -27,7 +32,7 @@ class SettingsActivity : Activity() {
         ui = Ui(this, pal)
 
         actionBar?.apply {
-            setBackgroundDrawable(ColorDrawable(pal.primary))
+            setBackgroundDrawable(ColorDrawable(if (pal.neon) pal.card else pal.primary))
             setDisplayHomeAsUpEnabled(true)
             title = "Settings"
         }
@@ -37,34 +42,42 @@ class SettingsActivity : Activity() {
             setPadding(ui.dp(16), ui.dp(16), ui.dp(16), ui.dp(24))
         }
 
-        // Presets
-        content.addView(ui.text("Travel presets", 18f, pal.text, bold = true), ui.lp(8))
+        // Travel presets
+        content.addView(section("Travel presets"))
         content.addView(ui.card().apply {
-            addView(ui.text("Tap one to set everything at once. You can still change the options below.", 14f, pal.muted))
+            addView(ui.text("Tap one to set everything at once. You can still change options below.", 14f, pal.muted))
             val row = LinearLayout(this@SettingsActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, ui.dp(12), 0, 0)
             }
             Preset.entries.forEach { p ->
-                val button = Button(this@SettingsActivity).apply {
-                    text = p.label
-                    isAllCaps = false
-                    textSize = 12f
-                    setTextColor(Color.WHITE)
-                    background = ui.rounded(pal.primary, 10)
-                    setOnClickListener {
-                        settings.applyPreset(p)
-                        this@SettingsActivity.recreate()
-                    }
-                }
-                row.addView(button, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    .apply { setMargins(0, 0, ui.dp(6), 0) })
+                row.addView(button(p.label) {
+                    settings.applyPreset(p)
+                    recreate()
+                }, ui.weightLp(6))
             }
             addView(row)
         }, ui.lp(16))
 
-        // Auto-check
-        content.addView(ui.text("Automatic checks", 18f, pal.text, bold = true), ui.lp(8))
+        // Networks
+        content.addView(section("Networks"))
+        content.addView(ui.card().apply {
+            addView(Switch(this@SettingsActivity).apply {
+                text = "Suggest a faster network"
+                setTextColor(pal.text)
+                isChecked = settings.suggestNetwork
+                setOnCheckedChangeListener { _, on -> settings.suggestNetwork = on }
+            })
+            addView(ui.text(
+                "Android does not let apps switch networks by themselves. When a faster network " +
+                        "is found, the app shows a Switch button that opens your phone's network " +
+                        "panel. You tap the network you want.",
+                13f, pal.muted
+            ))
+        }, ui.lp(16))
+
+        // Automatic checks
+        content.addView(section("Automatic checks"))
         content.addView(ui.card().apply {
             addView(Switch(this@SettingsActivity).apply {
                 text = "Check speed automatically"
@@ -72,15 +85,9 @@ class SettingsActivity : Activity() {
                 isChecked = settings.autoCheck
                 setOnCheckedChangeListener { _, on -> settings.autoCheck = on }
             })
-            addView(ui.text("Checks run only while the app is open, which saves battery.", 13f, pal.muted))
-        }, ui.lp(16))
-
-        // Interval
-        content.addView(ui.text("How often to check", 18f, pal.text, bold = true), ui.lp(8))
-        content.addView(ui.card().apply {
+            addView(ui.text("Checks run only while the app or its pop-out window is open.", 13f, pal.muted))
             val group = RadioGroup(this@SettingsActivity)
-            val labels = listOf("30 seconds", "1 minute", "2 minutes", "5 minutes")
-            labels.forEachIndexed { i, label ->
+            listOf("30 seconds", "1 minute", "2 minutes", "5 minutes").forEachIndexed { i, label ->
                 group.addView(RadioButton(this@SettingsActivity).apply {
                     text = label
                     setTextColor(pal.text)
@@ -94,8 +101,8 @@ class SettingsActivity : Activity() {
             addView(group)
         }, ui.lp(16))
 
-        // Threshold
-        content.addView(ui.text("Warn me when download is below", 18f, pal.text, bold = true), ui.lp(8))
+        // Warning threshold
+        content.addView(section("Warn me when download is below"))
         content.addView(ui.card().apply {
             val value = ui.text("${settings.thresholdMbps.toInt()} Mbps", 22f, pal.primary, bold = true)
             addView(value)
@@ -115,8 +122,49 @@ class SettingsActivity : Activity() {
             addView(ui.text("3 Mbps is enough for messages and maps. 5 Mbps is better for video.", 13f, pal.muted))
         }, ui.lp(16))
 
-        // Theme
-        content.addView(ui.text("Color theme", 18f, pal.text, bold = true), ui.lp(8))
+        // Pop-out window
+        content.addView(section("Pop-out window"))
+        content.addView(ui.card().apply {
+            addView(Switch(this@SettingsActivity).apply {
+                text = "Pop out when I leave the app"
+                setTextColor(pal.text)
+                isChecked = settings.popOnHome
+                setOnCheckedChangeListener { _, on -> settings.popOnHome = on }
+            })
+            addView(ui.text(
+                "Shows a small floating window with live speed over other apps. " +
+                        "You can also tap Pop out window on the main screen.",
+                13f, pal.muted
+            ))
+        }, ui.lp(16))
+
+        // Background
+        content.addView(section("Background"))
+        content.addView(ui.card().apply {
+            val group = RadioGroup(this@SettingsActivity)
+            listOf("Sci-Fi grid", "Plain color", "My photo").forEachIndexed { i, label ->
+                group.addView(RadioButton(this@SettingsActivity).apply {
+                    text = label
+                    setTextColor(pal.text)
+                    id = i + 1
+                })
+            }
+            group.check(settings.backgroundMode + 1)
+            group.setOnCheckedChangeListener { _, checkedId ->
+                val mode = checkedId - 1
+                if (mode == Settings.BG_PHOTO && settings.backgroundUri == null) {
+                    pickPhoto()
+                } else {
+                    settings.backgroundMode = mode
+                    recreate()
+                }
+            }
+            addView(group)
+            addView(button("Choose photo") { pickPhoto() }, ui.lp(0))
+        }, ui.lp(16))
+
+        // Color theme
+        content.addView(section("Color theme"))
         content.addView(ui.card().apply {
             val group = RadioGroup(this@SettingsActivity)
             Themes.all.forEachIndexed { i, theme ->
@@ -129,7 +177,7 @@ class SettingsActivity : Activity() {
             group.check(settings.themeIndex + 1)
             group.setOnCheckedChangeListener { _, checkedId ->
                 settings.themeIndex = checkedId - 1
-                this@SettingsActivity.recreate()
+                recreate()
             }
             addView(group)
         }, ui.lp(16))
@@ -139,7 +187,7 @@ class SettingsActivity : Activity() {
             addView(ui.label("Travel tips"))
             addView(ui.text(
                 "• Keep the app open on the train for live checks.\n" +
-                        "• The app re-tests when you switch between Wi-Fi and mobile data.\n" +
+                        "• Turn on Pop out when I leave the app to watch speed over other apps.\n" +
                         "• Choose Train / travel for checks every 30 seconds.",
                 14f, pal.text
             ))
@@ -150,6 +198,43 @@ class SettingsActivity : Activity() {
             addView(content)
         }
         setContentView(scroll)
+    }
+
+    private fun section(title: String) = ui.text(title, 18f, pal.text, bold = true).apply {
+        setPadding(0, 0, 0, ui.dp(8))
+    }
+
+    private fun button(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        textSize = 12f
+        setTextColor(Color.WHITE)
+        background = ui.rounded(pal.primary, 10)
+        setOnClickListener { onClick() }
+    }
+
+    private fun pickPhoto() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivityForResult(intent, PICK_PHOTO)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == PICK_PHOTO && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            try {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (e: SecurityException) {
+                // Permission could not be kept; the photo still shows until the app restarts.
+            }
+            settings.backgroundUri = uri.toString()
+            settings.backgroundMode = Settings.BG_PHOTO
+            recreate()
+        }
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {

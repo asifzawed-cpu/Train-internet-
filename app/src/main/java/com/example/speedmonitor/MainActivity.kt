@@ -2,20 +2,24 @@ package com.example.speedmonitor
 
 import android.Manifest
 import android.app.Activity
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
 import android.os.Bundle
 import android.telephony.TelephonyManager
+import android.util.Rational
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
-import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -44,26 +48,43 @@ class MainActivity : Activity() {
         const val RETEST_AFTER_CHANGE_MS = 15_000L
     }
 
+    /** One network's result from a test. [network] is null when the phone's default route is used. */
+    private data class NetResult(
+        val key: String,
+        val network: Network?,
+        val down: Double?,
+        val up: Double?,
+        val ping: Long?
+    )
+
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private lateinit var settings: Settings
     private lateinit var pal: Palette
     private lateinit var ui: Ui
 
+    private val nets = mutableMapOf<Network, NetworkCapabilities>()
+    private var lastResults: List<NetResult> = emptyList()
+    private var lastTransport: String? = null
+    private var lastTestAt = 0L
     private var autoJob: Job? = null
     private var testing = false
     private var builtWith: String? = null
-    private var lastTransport: String? = null
-    private var lastTestAt = 0L
-    private var currentCaps: NetworkCapabilities? = null
+    private var inPip = false
+    private var pipRequested = false
+    private var warningShown = false
+    private var suggestShown = false
     private val history = mutableListOf<String>()
 
     private val connectivity by lazy {
         getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     }
 
+    // Views
     private lateinit var networkValue: TextView
     private lateinit var linkValue: TextView
     private lateinit var statusText: TextView
+    private lateinit var networksText: TextView
+    private lateinit var suggestLabel: TextView
     private lateinit var downValue: TextView
     private lateinit var upValue: TextView
     private lateinit var pingValue: TextView
@@ -71,16 +92,26 @@ class MainActivity : Activity() {
     private lateinit var progress: ProgressBar
     private lateinit var testButton: Button
     private lateinit var historyText: TextView
+    private lateinit var networksCard: LinearLayout
+    private lateinit var suggestCard: LinearLayout
+    private lateinit var controlsCard: LinearLayout
+    private lateinit var historyCard: LinearLayout
+    private lateinit var footer: TextView
+    private lateinit var root: ScrollView
 
-    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+    private val netCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-            currentCaps = caps
-            runOnUiThread { onNetworkUpdate() }
+            runOnUiThread {
+                nets[network] = caps
+                onNetworkUpdate()
+            }
         }
 
         override fun onLost(network: Network) {
-            currentCaps = null
-            runOnUiThread { onNetworkUpdate() }
+            runOnUiThread {
+                nets.remove(network)
+                onNetworkUpdate()
+            }
         }
     }
 
@@ -88,34 +119,76 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
         pal = settings.palette()
-        ui = Ui(this, pal)
+        ui = Ui(this, pal, translucent = settings.backgroundMode == Settings.BG_PHOTO)
         builtWith = settings.snapshot()
 
-        actionBar?.setBackgroundDrawable(ColorDrawable(pal.primary))
-        title = "Speed Monitor"
+        actionBar?.apply {
+            setBackgroundDrawable(ColorDrawable(if (pal.neon) pal.card else pal.primary))
+            title = "Speed Monitor"
+        }
 
+        buildUi()
+        setContentView(root)
+
+        requestPermissions(arrayOf(Manifest.permission.READ_PHONE_STATE), 1)
+        connectivity.registerNetworkCallback(
+            NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build(),
+            netCallback
+        )
+        onNetworkUpdate()
+    }
+
+    private fun buildUi() {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(ui.dp(16), ui.dp(16), ui.dp(16), ui.dp(24))
         }
 
-        // Hero card: network and status
+        // Hero: current network and status
         val hero = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(ui.dp(18), ui.dp(18), ui.dp(18), ui.dp(18))
-            background = ui.rounded(pal.primary, 18)
+            background = ui.rounded(if (pal.neon) pal.card else pal.primary, 18, pal.stroke)
         }
-        networkValue = ui.text("Checking...", 22f, Color.WHITE, bold = true)
-        linkValue = ui.text("", 14f, Color.WHITE)
+        val heroFg = if (pal.neon) pal.primary else Color.WHITE
+        networkValue = ui.text("Checking...", 22f, heroFg, bold = true)
+        linkValue = ui.text("", 14f, if (pal.neon) pal.muted else Color.WHITE)
         statusText = ui.text("Ready", 14f, pal.text, bold = true).apply {
-            background = ui.rounded(Color.WHITE, 20)
+            background = ui.rounded(if (pal.neon) pal.bg else Color.WHITE, 20)
             setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(6))
         }
         hero.addView(networkValue)
         hero.addView(linkValue, ui.lp(12))
-        hero.addView(statusText, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        hero.addView(statusText)
         content.addView(hero, ui.lp(12))
+
+        // Networks: every connection the phone has, with the last speeds
+        networksText = ui.text("", 14f, pal.text)
+        networksCard = ui.card().apply {
+            addView(ui.label("Networks"))
+            addView(networksText)
+        }
+        content.addView(networksCard, ui.lp(12))
+
+        // Suggestion: a faster network is available (the user switches by tapping)
+        suggestLabel = ui.text("", 15f, pal.text, bold = true)
+        suggestCard = ui.card().apply {
+            background = ui.rounded(pal.card, 16, pal.primary)
+            addView(suggestLabel)
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, ui.dp(10), 0, 0)
+            }
+            row.addView(makeButton("Switch network", pal.primary) { openNetworkPanel() }, ui.weightLp(8))
+            row.addView(makeButton("Dismiss", pal.muted) {
+                suggestShown = false
+                refreshVisibility()
+            }, ui.weightLp(0))
+            addView(row)
+        }
+        content.addView(suggestCard, ui.lp(12))
 
         // Metric tiles
         downValue = ui.text("--", 18f, pal.text, bold = true)
@@ -127,26 +200,20 @@ class MainActivity : Activity() {
         metrics.addView(ui.card().apply { addView(ui.label("Ping")); addView(pingValue) }, ui.weightLp(0))
         content.addView(metrics, ui.lp(12))
 
-        // Warning card (hidden until needed)
+        // Warning
         warningCard = ui.text("", 15f, pal.warn).apply {
             background = ui.rounded(pal.warnBg, 14)
             setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(12))
-            visibility = View.GONE
         }
         content.addView(warningCard, ui.lp(12))
 
         // Controls
-        content.addView(ui.card().apply {
-            progress = ProgressBar(this@MainActivity).apply { visibility = View.GONE }
-            testButton = Button(this@MainActivity).apply {
-                text = "Test speed now"
-                isAllCaps = false
-                setTextColor(Color.WHITE)
-                background = ui.rounded(pal.primary, 12)
-                setOnClickListener { scope.launch { testAndShow() } }
-            }
+        progress = ProgressBar(this).apply { visibility = View.GONE }
+        testButton = makeButton("Test speed now", pal.primary) { scope.launch { testAndShow() } }
+        controlsCard = ui.card().apply {
             addView(progress, ui.lp(8))
-            addView(testButton, ui.lp(12))
+            addView(testButton, ui.lp(10))
+            addView(makeButton("Pop out window", pal.muted) { popOut() }, ui.lp(10))
             addView(Switch(this@MainActivity).apply {
                 text = "Check automatically while open"
                 setTextColor(pal.text)
@@ -157,30 +224,28 @@ class MainActivity : Activity() {
                     if (on) startAuto() else stopAuto()
                 }
             })
-        }, ui.lp(12))
+        }
+        content.addView(controlsCard, ui.lp(12))
 
         // History
-        content.addView(ui.card().apply {
+        historyText = ui.text("No tests yet", 14f, pal.muted)
+        historyCard = ui.card().apply {
             addView(ui.label("Recent tests"))
-            historyText = ui.text("No tests yet", 14f, pal.muted)
             addView(historyText)
-        }, ui.lp(12))
+        }
+        content.addView(historyCard, ui.lp(12))
 
-        content.addView(ui.text(
-            "Warning when download is below ${settings.thresholdMbps.toInt()} Mbps. " +
-                    "Change this in Settings.",
+        footer = ui.text(
+            "Warning below ${settings.thresholdMbps.toInt()} Mbps. Change settings from the menu.",
             12f, pal.muted
-        ))
+        )
+        content.addView(footer)
 
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(pal.bg)
+        root = ScrollView(this).apply {
+            background = ui.background(settings)
             addView(content)
         }
-        setContentView(scroll)
-
-        requestPermissions(arrayOf(Manifest.permission.READ_PHONE_STATE), 1)
-        connectivity.registerDefaultNetworkCallback(networkCallback)
-        onNetworkUpdate()
+        refreshVisibility()
     }
 
     override fun onResume() {
@@ -194,12 +259,13 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
-        stopAuto()
+        // Keep checking while in the pop-out window.
+        if (!pipRequested && !isInPictureInPictureMode) stopAuto()
         super.onPause()
     }
 
     override fun onDestroy() {
-        connectivity.unregisterNetworkCallback(networkCallback)
+        connectivity.unregisterNetworkCallback(netCallback)
         scope.cancel()
         super.onDestroy()
     }
@@ -227,29 +293,83 @@ class MainActivity : Activity() {
         onNetworkUpdate()
     }
 
-    // ---- Network ----
+    // ---- Pop-out window (picture-in-picture) ----
+
+    private fun popOut() {
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            setStatus("Pop-out window is not supported on this phone.", pal.warn)
+            return
+        }
+        pipRequested = true
+        enterPictureInPictureMode(
+            PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
+        )
+    }
+
+    override fun onUserLeaveHint() {
+        if (settings.popOnHome) popOut()
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+        if (!inPip) pipRequested = false
+        refreshVisibility()
+    }
+
+    /** In the pop-out window only the speed and status stay on screen. */
+    private fun refreshVisibility() {
+        val full = !inPip
+        networksCard.visibility = vis(full)
+        controlsCard.visibility = vis(full)
+        historyCard.visibility = vis(full)
+        footer.visibility = vis(full)
+        warningCard.visibility = vis(full && warningShown)
+        suggestCard.visibility = vis(full && suggestShown)
+    }
+
+    private fun vis(show: Boolean) = if (show) View.VISIBLE else View.GONE
+
+    // ---- Networks ----
 
     private fun onNetworkUpdate() {
-        val caps = currentCaps
+        val active = connectivity.activeNetwork
+        val caps = active?.let { connectivity.getNetworkCapabilities(it) }
         if (caps == null) {
             networkValue.text = "Offline"
             linkValue.text = "No connection right now"
-            setStatus("Offline. Will test when connected.", pal.warn)
+            if (!testing) setStatus("Offline. Will test when connected.", pal.warn)
             lastTransport = null
-            return
-        }
-        val key = transportKey(caps)
-        networkValue.text = if (key == "Mobile data") "Mobile data - ${cellularGeneration()}" else key
-        linkValue.text = "Link estimate: ${caps.linkDownstreamBandwidthKbps / 1000} Mbps"
+        } else {
+            val key = transportKey(caps)
+            networkValue.text = if (key == "Mobile data") "Mobile data - ${cellularGeneration()}" else key
+            linkValue.text = "Link estimate: ${caps.linkDownstreamBandwidthKbps / 1000} Mbps"
 
-        // Re-test when the network changes, e.g. from Wi-Fi to mobile data on a train.
-        val previous = lastTransport
-        lastTransport = key
-        val recentlyTested = System.currentTimeMillis() - lastTestAt < RETEST_AFTER_CHANGE_MS
-        if (previous != key && settings.autoCheck && !recentlyTested) {
-            setStatus("Network changed to $key. Re-testing...", pal.muted)
-            scope.launch { testAndShow() }
+            // Re-test when the network changes, e.g. Wi-Fi to mobile data on a train.
+            val previous = lastTransport
+            lastTransport = key
+            val recentlyTested = System.currentTimeMillis() - lastTestAt < RETEST_AFTER_CHANGE_MS
+            if (previous != key && settings.autoCheck && !recentlyTested) {
+                scope.launch { testAndShow() }
+            }
         }
+        renderNetworks(active)
+    }
+
+    private fun renderNetworks(active: Network?) {
+        val lines = mutableListOf<String>()
+        if (lastResults.isEmpty()) {
+            lines += "Tap Test speed now to compare networks."
+        } else {
+            lastResults.forEach { r ->
+                val mark = if (r.network == active) "  (current)" else ""
+                lines += "${r.key}: ${mbpsText(r.down)} down$mark"
+            }
+        }
+        if (nets.values.none { transportKey(it) == "Wi-Fi" }) {
+            lines += "Wi-Fi: not connected. Connect to Wi-Fi to compare it."
+        }
+        networksText.text = lines.joinToString("\n")
     }
 
     private fun transportKey(caps: NetworkCapabilities): String = when {
@@ -272,6 +392,16 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Opens the phone's network panel, where the user taps the network they want. */
+    private fun openNetworkPanel() {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Intent(android.provider.Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+        } else {
+            Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)
+        }
+        startActivity(intent)
+    }
+
     // ---- Speed test ----
 
     private suspend fun testAndShow() {
@@ -279,8 +409,27 @@ class MainActivity : Activity() {
         lastTestAt = System.currentTimeMillis()
         setTesting(true)
         try {
-            val result = withContext(Dispatchers.IO) { SpeedTest.run() }
-            showResult(result)
+            val active = connectivity.activeNetwork
+            val activeCaps = active?.let { connectivity.getNetworkCapabilities(it) }
+            val others = nets.filter { it.key != active && transportKey(it.value) != "Other network" }
+                .map { it.key to transportKey(it.value) }
+
+            val (primary, alternates) = withContext(Dispatchers.IO) {
+                val p = SpeedTest.run(active)
+                val a = others.map { (net, key) ->
+                    val r = SpeedTest.run(net)
+                    NetResult(key, net, r.downMbps, r.upMbps, r.pingMs)
+                }
+                p to a
+            }
+
+            val primaryKey = activeCaps?.let { transportKey(it) } ?: "Other network"
+            val primaryResult = NetResult(primaryKey, active, primary.downMbps, primary.upMbps, primary.pingMs)
+            lastResults = listOf(primaryResult) + alternates
+
+            showResult(primary)
+            showSuggestion(primaryResult, alternates)
+            renderNetworks(active)
         } finally {
             setTesting(false)
         }
@@ -291,7 +440,7 @@ class MainActivity : Activity() {
         testButton.isEnabled = !on
         testButton.text = if (on) "Testing..." else "Test speed now"
         progress.visibility = if (on) View.VISIBLE else View.GONE
-        if (on) setStatus("Testing download, upload and ping...", pal.muted)
+        if (on) setStatus("Testing networks...", pal.muted)
     }
 
     private fun showResult(r: SpeedResult) {
@@ -310,15 +459,33 @@ class MainActivity : Activity() {
         }
 
         val warnings = mutableListOf<String>()
-        if (slow) warnings += "Download is below ${threshold.toInt()} Mbps. Wait for a stronger signal or move to a better spot."
+        if (slow) {
+            warnings += "Download is below ${threshold.toInt()} Mbps. Wait for a stronger signal or try another network."
+        }
         if (failed) warnings += "Some checks failed (${r.error}). Check your signal and try again."
+        warningShown = warnings.isNotEmpty()
         warningCard.text = warnings.joinToString("\n\n")
-        warningCard.visibility = if (warnings.isEmpty()) View.GONE else View.VISIBLE
 
         val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
         history.add(0, "$time   Down ${mbpsText(r.downMbps)}   Up ${mbpsText(r.upMbps)}")
         while (history.size > HISTORY_SIZE) history.removeAt(history.size - 1)
         historyText.text = history.joinToString("\n")
+
+        refreshVisibility()
+    }
+
+    /** Suggests a faster network when one is clearly better (at least 1.5x). The user taps to switch. */
+    private fun showSuggestion(primary: NetResult, alternates: List<NetResult>) {
+        val best = alternates.filter { it.down != null }.maxByOrNull { it.down!! }
+        val currentDown = primary.down
+        val better = best != null && best.down != null &&
+                (currentDown == null || best.down >= currentDown * 1.5)
+        suggestShown = settings.suggestNetwork && better && best != null
+        if (suggestShown && best != null) {
+            suggestLabel.text = "${best.key} is faster: ${mbpsText(best.down)} vs " +
+                    "${mbpsText(currentDown)}. Tap Switch network to change."
+        }
+        refreshVisibility()
     }
 
     private fun setStatus(message: String, color: Int) {
@@ -332,7 +499,7 @@ class MainActivity : Activity() {
     // ---- Auto-check ----
 
     private fun startAuto() {
-        autoJob?.cancel()
+        if (autoJob?.isActive == true) return
         autoJob = scope.launch {
             while (isActive) {
                 testAndShow()
@@ -345,4 +512,15 @@ class MainActivity : Activity() {
         autoJob?.cancel()
         autoJob = null
     }
+
+    // ---- UI helpers ----
+
+    private fun makeButton(label: String, color: Int, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = ui.rounded(color, 12)
+            setOnClickListener { onClick() }
+        }
 }

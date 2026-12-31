@@ -3,7 +3,7 @@ package com.example.speedmonitor
 import android.content.Context
 import android.graphics.Color
 
-/** A full color set used across the app. */
+/** A full color set used across the app. [neon] switches on the sci-fi look. */
 data class Palette(
     val name: String,
     val bg: Int,
@@ -13,13 +13,17 @@ data class Palette(
     val muted: Int,
     val ok: Int,
     val warn: Int,
-    val warnBg: Int
+    val warnBg: Int,
+    val stroke: Int = Color.TRANSPARENT,
+    val neon: Boolean = false
 )
 
 object Themes {
     private fun c(hex: String) = Color.parseColor(hex)
 
     val all = listOf(
+        Palette("Sci-Fi", c("#050A14"), c("#0B1624"), c("#00E5FF"), c("#D8F7FF"), c("#5E8CA3"),
+            c("#00FF9C"), c("#FF2E63"), c("#2A0A14"), stroke = c("#1E6F80"), neon = true),
         Palette("Ocean", c("#EAF4FB"), c("#FFFFFF"), c("#0D6EFD"), c("#0B2540"), c("#5B6B7F"),
             c("#1B873F"), c("#B3261E"), c("#FDECEA")),
         Palette("Sunset", c("#FFF4EC"), c("#FFFFFF"), c("#E8590C"), c("#3A1C0D"), c("#8A5A44"),
@@ -36,11 +40,12 @@ enum class Preset(
     val label: String,
     val autoCheck: Boolean,
     val intervalSec: Int,
-    val thresholdMbps: Float
+    val thresholdMbps: Float,
+    val suggest: Boolean
 ) {
-    TRAVEL("Train / travel", true, 30, 3f),
-    BALANCED("Balanced", true, 60, 5f),
-    SAVER("Data saver", false, 300, 5f)
+    TRAVEL("Train / travel", true, 30, 3f, true),
+    BALANCED("Balanced", true, 60, 5f, true),
+    SAVER("Data saver", false, 300, 5f, false)
 }
 
 /** Saved user settings. */
@@ -48,6 +53,9 @@ class Settings(context: Context) {
 
     companion object {
         val INTERVALS = listOf(30, 60, 120, 300)
+        const val BG_GRID = 0
+        const val BG_PLAIN = 1
+        const val BG_PHOTO = 2
     }
 
     private val prefs = context.getSharedPreferences("speed_prefs", Context.MODE_PRIVATE)
@@ -76,14 +84,44 @@ class Settings(context: Context) {
             prefs.edit().putInt("themeIndex", value).apply()
         }
 
+    /** Suggest a faster network when one is found. The user always switches by hand. */
+    var suggestNetwork: Boolean
+        get() = prefs.getBoolean("suggestNetwork", true)
+        set(value) {
+            prefs.edit().putBoolean("suggestNetwork", value).apply()
+        }
+
+    var backgroundMode: Int
+        get() = prefs.getInt("backgroundMode", BG_GRID)
+        set(value) {
+            prefs.edit().putInt("backgroundMode", value).apply()
+        }
+
+    var backgroundUri: String?
+        get() = prefs.getString("backgroundUri", null)
+        set(value) {
+            prefs.edit().putString("backgroundUri", value).apply()
+        }
+
+    /** Pop the speed window out when the user leaves the app. */
+    var popOnHome: Boolean
+        get() = prefs.getBoolean("popOnHome", false)
+        set(value) {
+            prefs.edit().putBoolean("popOnHome", value).apply()
+        }
+
     fun palette(): Palette = Themes.all[themeIndex]
 
     fun applyPreset(p: Preset) {
         autoCheck = p.autoCheck
         intervalSec = p.intervalSec
         thresholdMbps = p.thresholdMbps
+        suggestNetwork = p.suggest
     }
 
     /** Changes when any setting changes, so screens know to rebuild. */
-    fun snapshot(): String = "$autoCheck|$intervalSec|$thresholdMbps|$themeIndex"
+    fun snapshot(): String = listOf(
+        autoCheck, intervalSec, thresholdMbps, themeIndex,
+        suggestNetwork, backgroundMode, backgroundUri, popOnHome
+    ).joinToString("|")
 }

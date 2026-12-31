@@ -1,5 +1,6 @@
 package com.example.speedmonitor
 
+import android.net.Network
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -14,6 +15,7 @@ data class SpeedResult(
 
 /**
  * Speed test using Cloudflare's public endpoints.
+ * Pass a [Network] to test that connection (for example Wi-Fi vs mobile data).
  * Each check runs on its own, so one failure does not hide the others.
  * Call run() from a background thread only.
  */
@@ -24,11 +26,11 @@ object SpeedTest {
     private const val CHUNK = 16 * 1024
     private const val TIMEOUT_MS = 15_000
 
-    fun run(): SpeedResult {
+    fun run(network: Network? = null): SpeedResult {
         val errors = mutableListOf<String>()
-        val ping = attempt("ping", errors) { measurePing() }
-        val down = attempt("download", errors) { measureDownload() }
-        val up = attempt("upload", errors) { measureUpload() }
+        val ping = attempt("ping", errors) { measurePing(network) }
+        val down = attempt("download", errors) { measureDownload(network) }
+        val up = attempt("upload", errors) { measureUpload(network) }
         return SpeedResult(
             downMbps = down,
             upMbps = up,
@@ -37,12 +39,12 @@ object SpeedTest {
         )
     }
 
-    /** Runs a check, retrying once on a network error. Records a short message on failure. */
+    /** Runs a check, retrying once on failure. Records a short message if it still fails. */
     private fun <T> attempt(name: String, errors: MutableList<String>, block: () -> T): T? {
         repeat(2) { tryNo ->
             try {
                 return block()
-            } catch (e: IOException) {
+            } catch (e: Exception) {
                 if (tryNo == 1) {
                     errors += "$name failed (${e.message ?: "network error"})"
                 } else {
@@ -53,16 +55,18 @@ object SpeedTest {
         return null
     }
 
-    private fun open(url: String): HttpURLConnection =
-        (URL(url).openConnection() as HttpURLConnection).apply {
+    private fun open(url: String, network: Network?): HttpURLConnection {
+        val raw = if (network != null) network.openConnection(URL(url)) else URL(url).openConnection()
+        return (raw as HttpURLConnection).apply {
             connectTimeout = TIMEOUT_MS
             readTimeout = TIMEOUT_MS
             useCaches = false
             setRequestProperty("Cache-Control", "no-cache")
         }
+    }
 
-    private fun measurePing(): Long {
-        val conn = open("$BASE/__down?bytes=0")
+    private fun measurePing(network: Network?): Long {
+        val conn = open("$BASE/__down?bytes=0", network)
         try {
             val start = System.nanoTime()
             conn.inputStream.use { it.readBytes() }
@@ -72,8 +76,8 @@ object SpeedTest {
         }
     }
 
-    private fun measureDownload(): Double {
-        val conn = open("$BASE/__down?bytes=$DOWN_BYTES")
+    private fun measureDownload(network: Network?): Double {
+        val conn = open("$BASE/__down?bytes=$DOWN_BYTES", network)
         try {
             val start = System.nanoTime()
             var total = 0L
@@ -91,9 +95,9 @@ object SpeedTest {
         }
     }
 
-    private fun measureUpload(): Double {
+    private fun measureUpload(network: Network?): Double {
         val payload = ByteArray(UP_BYTES) { (it % 251).toByte() }
-        val conn = open("$BASE/__up").apply {
+        val conn = open("$BASE/__up", network).apply {
             requestMethod = "POST"
             doOutput = true
             // Chunked streaming avoids the "connection abort" seen with a fixed length body.
