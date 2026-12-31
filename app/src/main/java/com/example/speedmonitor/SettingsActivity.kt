@@ -138,6 +138,22 @@ class SettingsActivity : Activity() {
             ))
         }, ui.lp(16))
 
+        // Travel mode
+        content.addView(section("Travel mode"))
+        content.addView(ui.card().apply {
+            addView(Switch(this@SettingsActivity).apply {
+                text = "Floating speed meter while the screen is on"
+                setTextColor(pal.text)
+                isChecked = settings.travelMode
+                setOnCheckedChangeListener { _, on -> settings.travelMode = on }
+            })
+            addView(ui.text(
+                "A circular meter at the bottom of the screen. Drag it anywhere, tap it to open the app. " +
+                        "Choosing the Train / travel preset turns this on.",
+                13f, pal.muted
+            ))
+        }, ui.lp(16))
+
         // Background
         content.addView(section("Background"))
         content.addView(ui.card().apply {

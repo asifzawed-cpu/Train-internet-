@@ -28,15 +28,7 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.*
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -49,13 +41,14 @@ class MainActivity : Activity() {
         const val RETEST_AFTER_CHANGE_MS = 15_000L
     }
 
-    /** One network's result from a test. [network] is null when the phone's default route is used. */
+    /** One network's result. [network] is null when the phone's default route is used. */
     private data class NetResult(
         val key: String,
         val network: Network?,
         val down: Double?,
         val up: Double?,
-        val ping: Long?
+        val ping: Long?,
+        val error: String?
     )
 
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -100,6 +93,7 @@ class MainActivity : Activity() {
     private lateinit var footer: TextView
     private lateinit var root: ScrollView
     private lateinit var overlaySwitch: Switch
+    private lateinit var travelSwitch: Switch
 
     private val netCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -166,7 +160,7 @@ class MainActivity : Activity() {
         hero.addView(statusText)
         content.addView(hero, ui.lp(12))
 
-        // Networks: every connection the phone has, with the last speeds
+        // Networks: live reading plus every connected network's test result
         networksText = ui.text("", 14f, pal.text)
         networksCard = ui.card().apply {
             addView(ui.label("Networks"))
@@ -174,7 +168,7 @@ class MainActivity : Activity() {
         }
         content.addView(networksCard, ui.lp(12))
 
-        // Suggestion: a faster network is available (the user switches by tapping)
+        // Suggestion: a faster network is available. The user switches by tapping.
         suggestLabel = ui.text("", 15f, pal.text, bold = true)
         suggestCard = ui.card().apply {
             background = ui.rounded(pal.card, 16, pal.primary)
@@ -233,6 +227,13 @@ class MainActivity : Activity() {
                 setOnCheckedChangeListener { _, on -> setLiveOverlay(on) }
             }
             addView(overlaySwitch)
+            travelSwitch = Switch(this@MainActivity).apply {
+                text = "Travel mode: floating speed meter"
+                setTextColor(pal.text)
+                isChecked = settings.travelMode
+                setOnCheckedChangeListener { _, on -> setTravelMode(on) }
+            }
+            addView(travelSwitch)
         }
         content.addView(controlsCard, ui.lp(12))
 
@@ -265,7 +266,7 @@ class MainActivity : Activity() {
             return
         }
         if (settings.autoCheck) startAuto()
-        if (settings.liveOverlay && android.provider.Settings.canDrawOverlays(this)) startOverlayService()
+        syncOverlayService()
     }
 
     override fun onPause() {
@@ -367,17 +368,17 @@ class MainActivity : Activity() {
     }
 
     private fun renderNetworks(active: Network?) {
-        val lines = mutableListOf<String>()
+        val lines = mutableListOf("Live now: ${rate(LiveState.liveDownBps)}")
         if (lastResults.isEmpty()) {
             lines += "Tap Test speed now to compare networks."
         } else {
             lastResults.forEach { r ->
-                val mark = if (r.network == active) "  (current)" else ""
+                val mark = if (r.network == active) "  (current)" else "  (tested in parallel, not switched)"
                 lines += "${r.key}: ${mbpsText(r.down)} down$mark"
             }
         }
         if (nets.values.none { transportKey(it) == "Wi-Fi" }) {
-            lines += "Wi-Fi: not connected. Connect to Wi-Fi to compare it."
+            lines += "Wi-Fi: not connected. Only connected networks can be compared."
         }
         networksText.text = lines.joinToString("\n")
     }
@@ -421,31 +422,39 @@ class MainActivity : Activity() {
         try {
             val active = connectivity.activeNetwork
             val activeCaps = active?.let { connectivity.getNetworkCapabilities(it) }
-            val others = nets.filter { it.key != active && transportKey(it.value) != "Other network" }
-                .map { it.key to transportKey(it.value) }
+            val primaryKey = activeCaps?.let { transportKey(it) } ?: "Other network"
 
-            val (primary, alternates) = withContext(Dispatchers.IO) {
-                val p = SpeedTest.run(active)
-                val a = others.map { (net, key) ->
-                    val r = SpeedTest.run(net)
-                    NetResult(key, net, r.downMbps, r.upMbps, r.pingMs)
+            // The current network first, then every other connected network.
+            // Only networks that are already connected are tested. Nothing switches.
+            val targets = mutableListOf<Pair<Network?, String>>(active to primaryKey)
+            nets.filter { it.key != active && transportKey(it.value) != "Other network" }
+                .forEach { (net, caps) -> targets += net to transportKey(caps) }
+
+            // All tests run at the same time.
+            val runs = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    targets.map { (net, key) ->
+                        async {
+                            val r = SpeedTest.run(net)
+                            NetResult(key, net, r.downMbps, r.upMbps, r.pingMs, r.error)
+                        }
+                    }.awaitAll()
                 }
-                p to a
             }
 
-            val primaryKey = activeCaps?.let { transportKey(it) } ?: "Other network"
-            val primaryResult = NetResult(primaryKey, active, primary.downMbps, primary.upMbps, primary.pingMs)
-            lastResults = listOf(primaryResult) + alternates
+            val primary = runs.first()
+            val alternates = runs.drop(1)
+            lastResults = runs
 
-            // Share the latest results with the floating live-speed label.
+            // Share the latest results with the floating label and meter.
             val bestAlt = alternates.filter { it.down != null }.maxByOrNull { it.down!! }
-            LiveState.currentLabel = primaryKey
-            LiveState.currentMbps = primary.downMbps
+            LiveState.currentLabel = primary.key
+            LiveState.currentMbps = primary.down
             LiveState.bestLabel = bestAlt?.key
             LiveState.bestMbps = bestAlt?.down
 
             showResult(primary)
-            showSuggestion(primaryResult, alternates)
+            showSuggestion(primary, alternates)
             renderNetworks(active)
         } finally {
             setTesting(false)
@@ -457,19 +466,19 @@ class MainActivity : Activity() {
         testButton.isEnabled = !on
         testButton.text = if (on) "Testing..." else "Test speed now"
         progress.visibility = if (on) View.VISIBLE else View.GONE
-        if (on) setStatus("Testing networks...", pal.muted)
+        if (on) setStatus("Testing networks at the same time...", pal.muted)
     }
 
-    private fun showResult(r: SpeedResult) {
-        downValue.text = mbpsText(r.downMbps)
-        upValue.text = mbpsText(r.upMbps)
-        pingValue.text = r.pingMs?.let { "$it ms" } ?: "--"
+    private fun showResult(r: NetResult) {
+        downValue.text = mbpsText(r.down)
+        upValue.text = mbpsText(r.up)
+        pingValue.text = r.ping?.let { "$it ms" } ?: "--"
 
         val threshold = settings.thresholdMbps.toDouble()
-        val slow = r.downMbps != null && r.downMbps < threshold
+        val slow = r.down != null && r.down < threshold
         val failed = r.error != null
         when {
-            r.downMbps == null && r.upMbps == null -> setStatus("Test failed", pal.warn)
+            r.down == null && r.up == null -> setStatus("Test failed", pal.warn)
             failed -> setStatus("Partial result", pal.warn)
             slow -> setStatus("Slow connection", pal.warn)
             else -> setStatus("Connection looks good", pal.ok)
@@ -484,7 +493,7 @@ class MainActivity : Activity() {
         warningCard.text = warnings.joinToString("\n\n")
 
         val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        history.add(0, "$time   Down ${mbpsText(r.downMbps)}   Up ${mbpsText(r.upMbps)}")
+        history.add(0, "$time   Down ${mbpsText(r.down)}   Up ${mbpsText(r.up)}")
         while (history.size > HISTORY_SIZE) history.removeAt(history.size - 1)
         historyText.text = history.joinToString("\n")
 
@@ -513,6 +522,9 @@ class MainActivity : Activity() {
     private fun mbpsText(value: Double?): String =
         value?.let { "%.1f Mbps".format(it) } ?: "--"
 
+    private fun rate(bps: Double): String =
+        if (bps >= 1_000_000) "%.1f Mb/s".format(bps / 1_000_000) else "%.0f kb/s".format(bps / 1_000)
+
     // ---- Auto-check ----
 
     private fun startAuto() {
@@ -530,30 +542,46 @@ class MainActivity : Activity() {
         autoJob = null
     }
 
-    // ---- Floating live-speed label ----
+    // ---- Floating views (label and travel meter) ----
 
     private fun setLiveOverlay(on: Boolean) {
-        if (!on) {
-            settings.liveOverlay = false
-            builtWith = settings.snapshot()
-            stopService(Intent(this, LiveSpeedService::class.java))
-            return
-        }
-        if (!android.provider.Settings.canDrawOverlays(this)) {
+        if (on && !hasOverlayPermission()) {
             overlaySwitch.isChecked = false
-            setStatus("Allow 'Display over other apps' for Speed Monitor, then turn this on again.", pal.warn)
-            startActivity(
-                Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-            )
             return
         }
-        settings.liveOverlay = true
+        settings.liveOverlay = on
         builtWith = settings.snapshot()
-        startOverlayService()
+        syncOverlayService()
     }
 
-    private fun startOverlayService() {
-        startForegroundService(Intent(this, LiveSpeedService::class.java))
+    private fun setTravelMode(on: Boolean) {
+        if (on && !hasOverlayPermission()) {
+            travelSwitch.isChecked = false
+            return
+        }
+        settings.travelMode = on
+        builtWith = settings.snapshot()
+        syncOverlayService()
+    }
+
+    /** Asks for "Display over other apps" once. Returns true when it is already allowed. */
+    private fun hasOverlayPermission(): Boolean {
+        if (android.provider.Settings.canDrawOverlays(this)) return true
+        setStatus("Allow 'Display over other apps' for Speed Monitor, then turn this on again.", pal.warn)
+        startActivity(
+            Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+        )
+        return false
+    }
+
+    /** Starts the floating service when a float is on, and stops it when none is. */
+    private fun syncOverlayService() {
+        val intent = Intent(this, LiveSpeedService::class.java)
+        if (settings.liveOverlay || settings.travelMode) {
+            startForegroundService(intent)
+        } else {
+            stopService(intent)
+        }
     }
 
     // ---- UI helpers ----

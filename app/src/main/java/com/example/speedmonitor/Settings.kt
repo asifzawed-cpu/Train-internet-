@@ -110,6 +110,13 @@ class Settings(context: Context) {
             prefs.edit().putBoolean("popOnHome", value).apply()
         }
 
+    /** Travel mode: a movable circular speed meter over other apps, shown while the screen is on. */
+    var travelMode: Boolean
+        get() = prefs.getBoolean("travelMode", false)
+        set(value) {
+            prefs.edit().putBoolean("travelMode", value).apply()
+        }
+
     /** Show the live speed label over other apps (needs "Display over other apps"). */
     var liveOverlay: Boolean
         get() = prefs.getBoolean("liveOverlay", false)
@@ -124,11 +131,12 @@ class Settings(context: Context) {
         intervalSec = p.intervalSec
         thresholdMbps = p.thresholdMbps
         suggestNetwork = p.suggest
+        travelMode = p == Preset.TRAVEL
     }
 
     /** Changes when any setting changes, so screens know to rebuild. */
     fun snapshot(): String = listOf(
         autoCheck, intervalSec, thresholdMbps, themeIndex,
-        suggestNetwork, backgroundMode, backgroundUri, popOnHome, liveOverlay
+        suggestNetwork, backgroundMode, backgroundUri, popOnHome, liveOverlay, travelMode
     ).joinToString("|")
 }
