@@ -13,6 +13,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.telephony.TelephonyManager
@@ -98,6 +99,7 @@ class MainActivity : Activity() {
     private lateinit var historyCard: LinearLayout
     private lateinit var footer: TextView
     private lateinit var root: ScrollView
+    private lateinit var overlaySwitch: Switch
 
     private val netCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -224,6 +226,13 @@ class MainActivity : Activity() {
                     if (on) startAuto() else stopAuto()
                 }
             })
+            overlaySwitch = Switch(this@MainActivity).apply {
+                text = "Show live speed over other apps"
+                setTextColor(pal.text)
+                isChecked = settings.liveOverlay
+                setOnCheckedChangeListener { _, on -> setLiveOverlay(on) }
+            }
+            addView(overlaySwitch)
         }
         content.addView(controlsCard, ui.lp(12))
 
@@ -256,6 +265,7 @@ class MainActivity : Activity() {
             return
         }
         if (settings.autoCheck) startAuto()
+        if (settings.liveOverlay && android.provider.Settings.canDrawOverlays(this)) startOverlayService()
     }
 
     override fun onPause() {
@@ -427,6 +437,13 @@ class MainActivity : Activity() {
             val primaryResult = NetResult(primaryKey, active, primary.downMbps, primary.upMbps, primary.pingMs)
             lastResults = listOf(primaryResult) + alternates
 
+            // Share the latest results with the floating live-speed label.
+            val bestAlt = alternates.filter { it.down != null }.maxByOrNull { it.down!! }
+            LiveState.currentLabel = primaryKey
+            LiveState.currentMbps = primary.downMbps
+            LiveState.bestLabel = bestAlt?.key
+            LiveState.bestMbps = bestAlt?.down
+
             showResult(primary)
             showSuggestion(primaryResult, alternates)
             renderNetworks(active)
@@ -511,6 +528,32 @@ class MainActivity : Activity() {
     private fun stopAuto() {
         autoJob?.cancel()
         autoJob = null
+    }
+
+    // ---- Floating live-speed label ----
+
+    private fun setLiveOverlay(on: Boolean) {
+        if (!on) {
+            settings.liveOverlay = false
+            builtWith = settings.snapshot()
+            stopService(Intent(this, LiveSpeedService::class.java))
+            return
+        }
+        if (!android.provider.Settings.canDrawOverlays(this)) {
+            overlaySwitch.isChecked = false
+            setStatus("Allow 'Display over other apps' for Speed Monitor, then turn this on again.", pal.warn)
+            startActivity(
+                Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            )
+            return
+        }
+        settings.liveOverlay = true
+        builtWith = settings.snapshot()
+        startOverlayService()
+    }
+
+    private fun startOverlayService() {
+        startForegroundService(Intent(this, LiveSpeedService::class.java))
     }
 
     // ---- UI helpers ----

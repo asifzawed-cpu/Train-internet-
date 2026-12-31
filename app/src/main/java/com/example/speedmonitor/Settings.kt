@@ -110,6 +110,13 @@ class Settings(context: Context) {
             prefs.edit().putBoolean("popOnHome", value).apply()
         }
 
+    /** Show the live speed label over other apps (needs "Display over other apps"). */
+    var liveOverlay: Boolean
+        get() = prefs.getBoolean("liveOverlay", false)
+        set(value) {
+            prefs.edit().putBoolean("liveOverlay", value).apply()
+        }
+
     fun palette(): Palette = Themes.all[themeIndex]
 
     fun applyPreset(p: Preset) {
@@ -122,6 +129,6 @@ class Settings(context: Context) {
     /** Changes when any setting changes, so screens know to rebuild. */
     fun snapshot(): String = listOf(
         autoCheck, intervalSec, thresholdMbps, themeIndex,
-        suggestNetwork, backgroundMode, backgroundUri, popOnHome
+        suggestNetwork, backgroundMode, backgroundUri, popOnHome, liveOverlay
     ).joinToString("|")
 }
