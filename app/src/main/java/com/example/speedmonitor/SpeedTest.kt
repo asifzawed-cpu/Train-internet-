@@ -1,78 +1,122 @@
 package com.example.speedmonitor
 
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
+/** Each value is null when that check failed. [error] lists the failed checks. */
 data class SpeedResult(
-    val downMbps: Double,
-    val upMbps: Double,
-    val pingMs: Long,
+    val downMbps: Double?,
+    val upMbps: Double?,
+    val pingMs: Long?,
     val error: String? = null
 )
 
 /**
- * Simple speed test using Cloudflare's public speed endpoints.
+ * Speed test using Cloudflare's public endpoints.
+ * Each check runs on its own, so one failure does not hide the others.
  * Call run() from a background thread only.
  */
 object SpeedTest {
     private const val BASE = "https://speed.cloudflare.com"
-    private const val DOWN_BYTES = 5_000_000
-    private const val UP_BYTES = 2_000_000
+    private const val DOWN_BYTES = 8_000_000
+    private const val UP_BYTES = 1_000_000
+    private const val CHUNK = 16 * 1024
+    private const val TIMEOUT_MS = 15_000
 
-    fun run(): SpeedResult = try {
-        val ping = measurePing()
-        val down = measureDownload()
-        val up = measureUpload()
-        SpeedResult(down, up, ping)
-    } catch (e: Exception) {
-        SpeedResult(0.0, 0.0, 0, e.message ?: e.javaClass.simpleName)
+    fun run(): SpeedResult {
+        val errors = mutableListOf<String>()
+        val ping = attempt("ping", errors) { measurePing() }
+        val down = attempt("download", errors) { measureDownload() }
+        val up = attempt("upload", errors) { measureUpload() }
+        return SpeedResult(
+            downMbps = down,
+            upMbps = up,
+            pingMs = ping,
+            error = if (errors.isEmpty()) null else errors.joinToString(", ")
+        )
     }
 
-    private fun measurePing(): Long {
-        val start = System.nanoTime()
-        val conn = (URL("$BASE/__down?bytes=0").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 5000
-            readTimeout = 5000
+    /** Runs a check, retrying once on a network error. Records a short message on failure. */
+    private fun <T> attempt(name: String, errors: MutableList<String>, block: () -> T): T? {
+        repeat(2) { tryNo ->
+            try {
+                return block()
+            } catch (e: IOException) {
+                if (tryNo == 1) {
+                    errors += "$name failed (${e.message ?: "network error"})"
+                } else {
+                    Thread.sleep(500)
+                }
+            }
         }
-        conn.inputStream.use { it.readBytes() }
-        conn.disconnect()
-        return (System.nanoTime() - start) / 1_000_000
+        return null
+    }
+
+    private fun open(url: String): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = TIMEOUT_MS
+            readTimeout = TIMEOUT_MS
+            useCaches = false
+            setRequestProperty("Cache-Control", "no-cache")
+        }
+
+    private fun measurePing(): Long {
+        val conn = open("$BASE/__down?bytes=0")
+        try {
+            val start = System.nanoTime()
+            conn.inputStream.use { it.readBytes() }
+            return (System.nanoTime() - start) / 1_000_000
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun measureDownload(): Double {
-        val conn = (URL("$BASE/__down?bytes=$DOWN_BYTES").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8000
-            readTimeout = 15000
-        }
-        val start = System.nanoTime()
-        var total = 0L
-        conn.inputStream.use { input ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val n = input.read(buffer)
-                if (n < 0) break
-                total += n
+        val conn = open("$BASE/__down?bytes=$DOWN_BYTES")
+        try {
+            val start = System.nanoTime()
+            var total = 0L
+            conn.inputStream.use { input ->
+                val buffer = ByteArray(CHUNK)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    total += n
+                }
             }
+            return mbps(total, System.nanoTime() - start)
+        } finally {
+            conn.disconnect()
         }
-        conn.disconnect()
-        return mbps(total, System.nanoTime() - start)
     }
 
     private fun measureUpload(): Double {
-        val payload = ByteArray(UP_BYTES) { 1 }
-        val conn = (URL("$BASE/__up").openConnection() as HttpURLConnection).apply {
+        val payload = ByteArray(UP_BYTES) { (it % 251).toByte() }
+        val conn = open("$BASE/__up").apply {
             requestMethod = "POST"
             doOutput = true
-            connectTimeout = 8000
-            readTimeout = 15000
-            setFixedLengthStreamingMode(payload.size)
+            // Chunked streaming avoids the "connection abort" seen with a fixed length body.
+            setChunkedStreamingMode(CHUNK)
             setRequestProperty("Content-Type", "application/octet-stream")
         }
-        val start = System.nanoTime()
-        conn.outputStream.use { it.write(payload) }
-        conn.responseCode
-        conn.disconnect()
-        return mbps(payload.size.toLong(), System.nanoTime() - start)
+        try {
+            val start = System.nanoTime()
+            conn.outputStream.use { out ->
+                var offset = 0
+                while (offset < payload.size) {
+                    val len = minOf(CHUNK, payload.size - offset)
+                    out.write(payload, offset, len)
+                    offset += len
+                }
+                out.flush()
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) throw IOException("HTTP $code")
+            return mbps(payload.size.toLong(), System.nanoTime() - start)
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun mbps(bytes: Long, nanos: Long): Double {
