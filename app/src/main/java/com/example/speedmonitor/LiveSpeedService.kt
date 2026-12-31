@@ -243,12 +243,22 @@ class LiveSpeedService : Service() {
 
     /** Hide the window when the screen is off, and pause the updates to save battery. */
     private fun applyScreenState() {
-        group?.visibility = if (screenOn) View.VISIBLE else View.GONE
+        updateVisibility()
         handler.removeCallbacks(tick)
         if (screenOn && group != null) handler.post(tick)
     }
 
+    /**
+     * Shown over other apps only. Hidden while the screen is off and while
+     * Speed Monitor's own screens are open, so they never cover its controls.
+     */
+    private fun updateVisibility() {
+        val showOverOtherApps = screenOn && LiveState.appResumed == 0
+        group?.visibility = if (showOverOtherApps) View.VISIBLE else View.GONE
+    }
+
     private fun updateViews() {
+        updateVisibility()
         val (down, up) = TrafficMeter.sample()
         meterView?.mbps = down * 8 / 1_000_000   // bytes/s to Mbps for the dial
         labelView?.text = labelText(down, up)

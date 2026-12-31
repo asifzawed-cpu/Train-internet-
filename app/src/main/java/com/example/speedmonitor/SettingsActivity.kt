@@ -266,6 +266,16 @@ class SettingsActivity : Activity() {
         startActivityForResult(intent, PICK_PHOTO)
     }
 
+    override fun onResume() {
+        super.onResume()
+        LiveState.appResumed++
+    }
+
+    override fun onPause() {
+        LiveState.appResumed = (LiveState.appResumed - 1).coerceAtLeast(0)
+        super.onPause()
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == PICK_PHOTO && resultCode == RESULT_OK) {

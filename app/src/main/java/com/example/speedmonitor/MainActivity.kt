@@ -268,6 +268,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        LiveState.appResumed++
         // Settings may have changed on the settings screen; rebuild with the new values.
         if (builtWith != settings.uiSnapshot()) {
             recreate()
@@ -283,6 +284,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        LiveState.appResumed = (LiveState.appResumed - 1).coerceAtLeast(0)
         // Keep checking while in the pop-out window.
         if (!pipRequested && !isInPictureInPictureMode) {
             stopAuto()
